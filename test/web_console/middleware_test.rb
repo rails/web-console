@@ -2,263 +2,345 @@
 
 require "test_helper"
 
-module WebConsole
-  class MiddlewareTest < ActionDispatch::IntegrationTest
-    class Application
-      def initialize(options = {})
-        @response_content_type = options.fetch(:response_content_type, "text/html")
-        @response_content_length = options.fetch(:response_content_length, nil)
-      end
-
-      def call(env)
-        [ status, headers, body ]
-      end
-
-      def body
-        @body ||= StringIO.new(<<-HTML.strip_heredoc)
-          <html>
-            <head>
-              <title>Hello world</title>
-            </head>
-            <body>
-              <p id="hello-world">Hello world</p>
-            </body>
-          </html>
-        HTML
-      end
-
-      private
-
-        def status
-          500
-        end
-
-        def headers
-          Hash.new.tap do |header_hash|
-            header_hash[Rack::CONTENT_TYPE] = "#{@response_content_type}; charset=utf-8" unless @response_content_type.nil?
-            header_hash[Rack::CONTENT_LENGTH] = @response_content_length unless @response_content_length.nil?
-          end
-        end
-    end
-
-    setup do
-      Thread.current[:__web_console_exception] = nil
-      Thread.current[:__web_console_binding] = nil
-      Rails.stubs(:root).returns Pathname(__FILE__).parent
-      Request.stubs(:permissions).returns(IPAddr.new("0.0.0.0/0"))
-
-      Middleware.mount_point = ""
-      @app = Middleware.new(Application.new)
-    end
-
-    test "render console in an html application from web_console.binding" do
-      Thread.current[:__web_console_binding] = binding
-
-      get "/", params: nil
-
-      assert_select "#console"
-    end
-
-    test "render console in an html application from web_console.exception" do
-      Thread.current[:__web_console_exception] = raise_exception
-
-      get "/", params: nil
-
-      assert_select "body > #console"
-    end
-
-    test "render error_page.js from web_console.exception" do
-      Thread.current[:__web_console_exception] = raise_exception
-
-      get "/", params: nil
-
-      assert_select "body > script[data-template=error_page]"
-    end
-
-    test "render console if response format is HTML" do
-      Thread.current[:__web_console_binding] = binding
-      @app = Middleware.new(Application.new(response_content_type: "text/html"))
-
-      get "/", params: nil
-
-      assert_select "#console"
-    end
-
-    test "sets correct content-length header" do
-      Thread.current[:__web_console_binding] = binding
-      @app = Middleware.new(Application.new(response_content_length: 7))
-
-      get "/", params: nil
-
-      assert_equal(response.body.size, response.headers[Rack::CONTENT_LENGTH].to_i)
-    end
-
-    test "it closes original body if rendering console" do
-      Thread.current[:__web_console_binding] = binding
-      inner_app = Application.new(response_content_type: "text/html")
-      @app = Middleware.new(inner_app)
-
-      get "/", params: nil
-
-      assert(inner_app.body.closed?, "body should be closed")
-    end
-
-    test "does not render console if response format is empty" do
-      Thread.current[:__web_console_binding] = binding
-      @app = Middleware.new(Application.new(response_content_type: nil))
-
-      get "/", params: nil
-
-      assert_select "#console", 0
-    end
-
-    test "does not render console if response format is not HTML" do
-      Thread.current[:__web_console_binding] = binding
-      @app = Middleware.new(Application.new(response_content_type: "application/json"))
-
-      get "/", params: nil
-
-      assert_select "#console", 0
-    end
-
-    test "returns x-web-console-session-id as response header" do
-      Thread.current[:__web_console_binding] = binding
-
-      get "/", params: nil
-
-      session_id = response.headers["x-web-console-session-id"]
-
-      assert_not Session.find(session_id).nil?
-    end
-
-    test "doesn't render console in non html response" do
-      Thread.current[:__web_console_binding] = binding
-      @app = Middleware.new(Application.new(response_content_type: "application/json"))
-
-      get "/", params: nil
-
-      assert_select "#console", 0
-    end
-
-    test "doesn't render console from not allowed IP" do
-      Thread.current[:__web_console_binding] = binding
-      Request.stubs(:permissions).returns(IPAddr.new("127.0.0.1"))
-
-      silence(:stderr) do
-        get "/", params: nil, headers: { "REMOTE_ADDR" => "1.1.1.1" }
-      end
-
-      assert_select "#console", 0
-    end
-
-    test "doesn't render console without a web_console.binding or web_console.exception" do
-      get "/", params: nil
-
-      assert_select "#console", 0
-    end
-
-    test "can evaluate code and return it as a JSON" do
-      session, line = Session.new([[binding]]), __LINE__
-
-      Session.stubs(:from).returns(session)
-
-      get "/", params: nil
-      put "/repl_sessions/#{session.id}", xhr: true, params: { input: "line" }
-
-      assert_equal("=> #{line}\n", JSON.parse(response.body)["output"])
-    end
-
-    test "can switch bindings on error pages" do
-      session = Session.new([WebConsole::ExceptionMapper.new(raise_exception)])
-
-      Session.stubs(:from).returns(session)
-
-      get "/", params: nil
-      post "/repl_sessions/#{session.id}/trace", xhr: true, params: { frame_id: 1 }
-
-      assert_equal({ ok: true }.to_json, response.body)
-    end
-
-    test "can switch to the cause on error pages" do
-      nested_error = begin
-                       raise "First error"
-                     rescue
-                       raise "Second Error" rescue $!
-                     end
-
-      session = Session.new(WebConsole::ExceptionMapper.follow(nested_error))
-
-      Session.stubs(:from).returns(session)
-
-      get "/", params: nil
-      post "/repl_sessions/#{session.id}/trace", xhr: true, params: { frame_id: 1, exception_object_id: nested_error.cause.object_id }
-
-      assert_equal({ ok: true }.to_json, response.body)
-    end
-
-    test "can be changed mount point" do
-      Middleware.mount_point = "/customized/path"
-
-      session, value = Session.new([[binding]]), __LINE__
-      put "/customized/path/repl_sessions/#{session.id}", params: { input: "value" }, xhr: true
-
-      assert_equal("=> #{value}\n", JSON.parse(response.body)["output"])
-    end
-
-    test "can return context information by passing a context param" do
-      hello = hello = "world"
-      session = Session.new([[binding]])
-      Session.stubs(:from).returns(session)
-
-      get "/"
-      put "/repl_sessions/#{session.id}", xhr: true, params: { context: "" }
-
-      assert_includes(JSON.parse(response.body)["context"], local_variables.map(&:to_s))
-    end
-
-    test "unavailable sessions respond to the user with a message" do
-      put "/repl_sessions/no_such_session", xhr: true, params: { input: "__LINE__" }
-
-      assert_equal(404, response.status)
-    end
-
-    test "unavailable sessions can occur on binding switch" do
-      post "/repl_sessions/no_such_session/trace", xhr: true, params: { frame_id: 1 }
-
-      assert_equal(404, response.status)
-    end
-
-    test "reraises application errors" do
-      @app = proc { raise }
-
-      assert_raises(RuntimeError) { get "/" }
-    end
-
-    test "logs internal errors with Rails.logger" do
-      io = StringIO.new
-      logger = ActiveSupport::Logger.new(io)
-      old_logger, Rails.logger = Rails.logger, logger
-
+class WebConsole::MiddlewareTest < ActionDispatch::IntegrationTest
+  class Boom < StandardError; end
+
+  App = ->(env) do
+    request = ActionDispatch::Request.new(env)
+    answer = 42
+
+    case request.path_info
+    when "/console"
+      binding.console
+      [200, { "content-type" => "text/html", "content-length" => "28" }, ["<html><body>Hi</body></html>"]]
+    when "/fragment"
+      binding.console
+      [200, { "content-type" => "text/html" }, ["Hi"]]
+    when "/json"
+      binding.console
+      [200, { "content-type" => "application/json" }, ["{}"]]
+    when "/console_boom"
+      binding.console
+      -> { later = :raised; raise Boom, "boom with #{later}" }.call
+    when "/boom"
+      raise Boom, "boom with #{answer}"
+    when "/thread"
+      Thread.new do
+        Thread.current.report_on_exception = false
+        inner = :thread
+        raise Boom, "boom with #{inner}"
+      end.value
+    when "/cause"
       begin
-        @app.stubs(:call_app).raises("whoops")
-
-        get "/"
-      rescue RuntimeError
-        output = io.rewind && io.read
-        lines = output.lines
-
-        assert_equal ["\n", "RuntimeError: whoops\n"], lines.slice!(0, 2)
-      ensure
-        Rails.logger = old_logger
+        cause = :inner
+        raise Boom, "boom with #{cause}"
+      rescue Boom
+        outer = :outer
+        raise "boom with #{outer}"
       end
+    else
+      [200, { "content-type" => "text/html" }, ["<html><body>Hi</body></html>"]]
+    end
+  end
+
+  setup do
+    @app = build_app(App)
+  end
+
+  test "does not render a console unless requested" do
+    get "/", headers: local
+
+    assert_equal "<html><body>Hi</body></html>", response.body
+  end
+
+  test "renders a console for Binding#console" do
+    get "/console", headers: local
+
+    assert_match %r{<script nonce="" data-url="/rails/web_console/\h{32}">.*</script></body></html>\z}m, response.body
+    assert_equal response.body.bytesize.to_s, response.headers["content-length"]
+  end
+
+  test "renders a console at the end of pages without a body tag" do
+    get "/fragment", headers: local
+
+    assert_match %r{\AHi<script nonce="" data-url="[^"]+">.*</script>\z}m, response.body
+  end
+
+  test "renders a console with the content security policy nonce" do
+    get "/console", headers: local.merge("action_dispatch.content_security_policy_nonce" => "secret")
+
+    assert_includes response.body, %(<script nonce="secret" )
+  end
+
+  test "does not render a console in non HTML responses" do
+    get "/json", headers: local
+
+    assert_equal "{}", response.body
+  end
+
+  test "does not render a console for not allowed addresses" do
+    get "/console", headers: local.merge("REMOTE_ADDR" => "1.1.1.1")
+    assert_no_match(/script/, response.body)
+
+    get "/boom", headers: local.merge("REMOTE_ADDR" => "1.1.1.1")
+    assert_no_match(%r{/rails/web_console/\h{32}}, response.body)
+  end
+
+  test "localhost is always allowed" do
+    @app = build_app(App, "8.8.8.8")
+
+    ["127.0.0.1", "::1", "::ffff:127.0.0.1"].each do |address|
+      get "/console", headers: local.merge("REMOTE_ADDR" => address)
+      assert_match(/script/, response.body, address)
+    end
+  end
+
+  test "allows single addresses" do
+    @app = build_app(App, "8.8.8.8")
+
+    get "/console", headers: local.merge("REMOTE_ADDR" => "8.8.8.8")
+    assert_match(/script/, response.body)
+
+    get "/console", headers: local.merge("REMOTE_ADDR" => "8.8.4.4")
+    assert_no_match(/script/, response.body)
+  end
+
+  test "allows whole networks" do
+    @app = build_app(App, "172.16.0.0/12")
+
+    ["172.16.0.1", "172.31.255.254"].each do |address|
+      get "/console", headers: local.merge("REMOTE_ADDR" => address)
+      assert_match(/script/, response.body, address)
+    end
+  end
+
+  test "allows multiple networks" do
+    @app = build_app(App, ["172.16.0.0/12", IPAddr.new("192.168.0.0/16")])
+
+    ["172.16.0.1", "192.168.0.1"].each do |address|
+      get "/console", headers: local.merge("REMOTE_ADDR" => address)
+      assert_match(/script/, response.body, address)
+    end
+  end
+
+  test "does not allow UNIX sockets" do
+    get "/console", headers: local.merge("REMOTE_ADDR" => "unix:")
+
+    assert_no_match(/script/, response.body)
+  end
+
+  test "allows allowed addresses forwarded by allowed proxies" do
+    get "/console", headers: local.merge("REMOTE_ADDR" => "127.0.0.1", "HTTP_X_FORWARDED_FOR" => "127.0.0.2")
+
+    assert_match(/script/, response.body)
+  end
+
+  test "does not allow not allowed addresses forwarded by allowed proxies" do
+    get "/console", headers: local.merge("REMOTE_ADDR" => "127.0.0.1", "HTTP_X_FORWARDED_FOR" => "1.1.1.1")
+
+    assert_no_match(/script/, response.body)
+  end
+
+  test "does not allow lying not allowed addresses forwarded by allowed proxies" do
+    get "/console", headers: local.merge("REMOTE_ADDR" => "127.0.0.1", "HTTP_X_FORWARDED_FOR" => "10.0.0.1, 127.0.0.2")
+
+    assert_no_match(/script/, response.body)
+  end
+
+  test "does not allow allowed addresses forwarded by not allowed proxies" do
+    get "/console", headers: local.merge("REMOTE_ADDR" => "10.0.0.1", "HTTP_X_FORWARDED_FOR" => "127.0.0.2")
+
+    assert_no_match(/script/, response.body)
+  end
+
+  test "does not allow spoofed addresses" do
+    get "/console", headers: local.merge("HTTP_CLIENT_IP" => "127.0.0.1", "HTTP_X_FORWARDED_FOR" => "127.0.0.2")
+
+    assert_no_match(/script/, response.body)
+  end
+
+  test "does not leak the binding into the next request" do
+    get "/console", headers: local
+    get "/", headers: local
+
+    assert_no_match(/script/, response.body)
+  end
+
+  test "evaluates code in the binding" do
+    get "/console", headers: local
+
+    assert_equal({ "output" => "=> 43" }, console(input: "answer + 1"))
+    assert_equal({ "output" => "=> 84" }, console(input: "question = answer * 2"))
+    assert_equal({ "output" => "=> 84" }, console(input: "question"))
+  end
+
+  test "renders the errors of the evaluated code" do
+    get "/console", headers: local
+
+    assert_match(/\ANameError: undefined local variable or method .nope./, console(input: "nope")["error"])
+    assert_match(/\ASyntaxError: /, console(input: ")")["error"])
+    assert_no_match(%r{lib/web_console\.rb}, console(input: "raise 'oops'")["error"])
+  end
+
+  test "completes the last word of the input" do
+    get "/console", headers: local
+
+    assert_equal ["answer"], console(complete: "ans")["candidates"]
+    assert_includes console(complete: "answer.to_")["candidates"], "answer.to_s"
+    assert_includes console(complete: "WebConsole::Mid")["candidates"], "WebConsole::Middleware"
+    assert_empty console(complete: "nope.")["candidates"]
+  end
+
+  test "does not evaluate code for not allowed addresses" do
+    get "/console", headers: local
+
+    post console_path, params: { input: "1" }, headers: local.merge("REMOTE_ADDR" => "1.1.1.1")
+
+    assert_equal "<html><body>Hi</body></html>", response.body
+  end
+
+  test "responds with not found for unknown consoles" do
+    post "/rails/web_console/#{"0" * 32}", params: { input: "1" }, headers: local
+
+    assert_response :not_found
+    assert_match(/no longer available/, response.parsed_body["error"])
+  end
+
+  test "forgets the oldest consoles" do
+    get "/console", headers: local
+    oldest = console_path
+
+    WebConsole::MAX_SESSIONS.times { get "/console", headers: local }
+    post oldest, params: { input: "1" }, headers: local
+
+    assert_response :not_found
+  end
+
+  test "renders no console for the requests of page resources" do
+    get "/boom", headers: local.merge("Sec-Fetch-Dest" => "image")
+
+    assert_response :internal_server_error
+    assert_nil console_path
+  end
+
+  test "renders a console for the requests of fetch" do
+    get "/boom", headers: local.merge("Sec-Fetch-Dest" => "empty")
+
+    assert_response :internal_server_error
+    assert_not_nil console_path
+  end
+
+  test "keeps the recently used consoles" do
+    get "/console", headers: local
+    oldest = console_path
+
+    (WebConsole::MAX_SESSIONS - 1).times { get "/console", headers: local }
+    post oldest, params: { input: "1" }, headers: local
+    get "/console", headers: local
+    post oldest, params: { input: "answer" }, headers: local
+
+    assert_response :success
+    assert_equal({ "output" => "=> 42" }, response.parsed_body)
+  end
+
+  test "renders a console on error pages" do
+    get "/boom", headers: local
+
+    assert_response :internal_server_error
+    assert_equal({ "output" => "=> 42" }, console(input: "answer"))
+  end
+
+  test "renders a console for the errors raised in other threads" do
+    get "/thread", headers: local
+
+    assert_response :internal_server_error
+    assert_equal({ "output" => "=> :thread" }, console(input: "inner"))
+    assert_equal({ "output" => "=> 42" }, console(input: "answer"))
+  end
+
+  test "evaluates code in the selected frame of an error page" do
+    get "/boom", headers: local
+
+    frame = css_select(".trace-frames").find { |link| link.text.include?("debug_exceptions.rb") }
+    params = { exception: frame["data-exception-object-id"], frame: frame["data-frame-id"] }
+
+    assert_equal({ "output" => "=> ActionDispatch::DebugExceptions" }, console(input: "self.class", **params))
+    assert_equal({ "error" => "There is no binding available for this frame." }, console(input: "1", **params, frame: 10_000))
+  end
+
+  test "evaluates code in the frames of the causes of an exception" do
+    get "/cause", headers: local
+
+    outer, inner = css_select(".trace-frames").map { |link| link["data-exception-object-id"] }.uniq
+    outer_frame, inner_frame = [outer, inner].map do |exception|
+      css_select(".trace-frames[data-exception-object-id='#{exception}']").find { |link| link.text.include?(__FILE__) }["data-frame-id"]
     end
 
-    private
-
-      def raise_exception
-        raise
-      rescue => exc
-        exc
-      end
+    assert_equal({ "output" => "=> :outer" }, console(input: "outer"))
+    assert_equal({ "output" => "=> :inner" }, console(input: "cause", exception: inner, frame: inner_frame))
+    assert_equal({ "output" => "=> :outer" }, console(input: "outer", exception: outer, frame: outer_frame))
   end
+
+  test "prefers the exception over the requested console" do
+    get "/console_boom", headers: local
+
+    frame = css_select(".trace-frames").find { |link| link.text.include?("block in") && link.text.include?(__FILE__) }
+    params = { exception: frame["data-exception-object-id"], frame: frame["data-frame-id"] }
+
+    assert_equal({ "output" => "=> :raised" }, console(input: "later"))
+    assert_equal({ "output" => "=> 42" }, console(input: "answer", **params))
+  end
+
+  test "renders the requested console on error pages without the debug gem" do
+    without_debug do
+      get "/console_boom", headers: local
+    end
+
+    assert_response :internal_server_error
+    assert_equal({ "output" => "=> 42" }, console(input: "answer"))
+    assert_match(/undefined local variable or method .later./, console(input: "later")["error"])
+  end
+
+  test "does not render a console on error pages without the debug gem" do
+    without_debug do
+      get "/boom", headers: local
+    end
+
+    assert_response :internal_server_error
+    assert_no_match(%r{/rails/web_console/\h{32}}, response.body)
+  end
+
+  private
+    def build_app(app, permissions = nil)
+      Rack::Lint.new(
+        WebConsole::Middleware.new(
+          Rack::Lint.new(
+            ActionDispatch::DebugExceptions.new(app, nil, :default, [WebConsole::Interceptor]),
+          ),
+          permissions,
+        ),
+      )
+    end
+
+    def local
+      { "action_dispatch.show_detailed_exceptions" => true, "action_dispatch.show_exceptions" => :all }
+    end
+
+    def without_debug
+      capture_frames = WebConsole.method(:capture_frames)
+      WebConsole.define_singleton_method(:capture_frames) { |_frames, &block| block.call }
+      yield
+    ensure
+      WebConsole.define_singleton_method(:capture_frames, capture_frames)
+    end
+
+    def console_path
+      response.body[%r{/rails/web_console/\h{32}}]
+    end
+
+    def console(**params)
+      @console_path ||= console_path
+      post @console_path, params: params, headers: local
+      response.parsed_body
+    end
 end

@@ -2,6 +2,24 @@
 
 ## main (unreleased)
 
+* Modernize and simplify _Web Console_ as a single-file middleware, `WebConsole::Middleware`,
+  with a single plain JavaScript file for the frontend. There are no templates
+  anymore.
+* Replace `Kernel#console` with `Binding#console`. Calling it more than once in
+  a request opens the console in the last binding instead of raising
+  `WebConsole::DoubleRenderError`.
+* Use the frame inspector of the optional `debug` gem to render consoles on the
+  error pages. The consoles evaluate code in the selected frame of the trace,
+  including the frames of the causes of the exception.
+* Drop the `bindex` and `actionview` dependencies. Only `railties` and
+  `actionpack` are required.
+* Drop every configuration option but `config.web_console.permissions`. The
+  `allowed_ips`, `whitelisted_ips`, `whiny_requests`, `template_paths`,
+  `mount_point` and `development_only` options were removed.
+* Abort the boot of the application outside of the development and test
+  environments. This can no longer be turned off with
+  `config.web_console.development_only`.
+
 # 4.3.0
 
 * [#342](https://github.com/rails/web-console/pull/342) Always permit IPv4-mapped IPv6 loopback addresses ([@zunda]).

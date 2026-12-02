@@ -2,48 +2,40 @@
 
 require "test_helper"
 
-module WebConsole
-  class IntegrationTest < ActiveSupport::TestCase
-    test "Exception#bindings returns all the bindings of where the error originated" do
-      exc = FlatScenario.new.call
-
-      assert_equal 6, SourceLocation.new(exc.bindings.first).lineno
-    end
-
-    test "Exception#bindings returns all the bindings for a custom error" do
-      exc = CustomErrorScenario.new.call
-
-      assert_equal 8, SourceLocation.new(exc.bindings.first).lineno
-    end
-
-    test "Exception#bindings returns all the bindings for a bad custom error" do
-      exc = BadCustomErrorScenario.new.call
-
-      assert_equal 13, SourceLocation.new(exc.bindings.first).lineno
-    end
-
-    test "Exception#bindings goes down the stack" do
-      exc = BasicNestedScenario.new.call
-
-      assert_equal 14, SourceLocation.new(exc.bindings.first).lineno
-    end
-
-    test "Exception#bindings inside of an eval" do
-      exc = EvalNestedScenario.new.call
-
-      assert_equal 14, SourceLocation.new(exc.bindings.first).lineno
-    end
-
-    test "re-raising doesn't lose Exception#bindings information" do
-      exc = ReraisedScenario.new.call
-
-      assert_equal 6, SourceLocation.new(exc.bindings.first).lineno
-    end
-
-    test "Exception#bindings is empty when exception is still not raised" do
-      exc = RuntimeError.new
-
-      assert_equal [], exc.bindings
-    end
+class WebConsole::IntegrationTest < ActionDispatch::IntegrationTest
+  setup do
+    @app = Rails.application
   end
+
+  test "renders a console requested by a controller" do
+    get "/"
+
+    assert_response :ok
+    assert_equal({ "output" => "=> 42" }, console(input: "answer"))
+  end
+
+  test "renders a console for the permitted addresses" do
+    get "/", headers: { "REMOTE_ADDR" => "172.16.0.1" }
+    assert_match console_url, response.body
+
+    get "/", headers: { "REMOTE_ADDR" => "1.1.1.1" }
+    assert_no_match console_url, response.body
+  end
+
+  test "renders a console on error pages" do
+    get "/error"
+
+    assert_response :internal_server_error
+    assert_equal({ "output" => "=> 42" }, console(input: "answer"))
+  end
+
+  private
+    def console_url
+      %r{/rails/web_console/\h{32}}
+    end
+
+    def console(**params)
+      post response.body[console_url], params: params
+      response.parsed_body
+    end
 end
