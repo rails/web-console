@@ -14,10 +14,14 @@ jobs:
       fail-fast: false
       matrix:
         ruby: ['3.2', 'head']
-        rails: [ '8.0', '8.1', 'edge' ]
+        rails: [ '7.1', '7.2', '8.0', '8.1', 'edge' ]
         exclude:
           - ruby: '3.2'
             rails: 'edge'
+          - ruby: 'head'
+            rails: '7.1'
+          - ruby: 'head'
+            rails: '7.2'
 
     env:
       RAILS_VERSION: ${{ matrix.rails }}

@@ -17,9 +17,8 @@ Gem::Specification.new do |s|
 
   s.required_ruby_version = ">= 3.2"
 
-  rails_version = ">= 8.0.0"
+  rails_version = ">= 7.1.0"
 
-  s.add_dependency "railties",    rails_version
-  s.add_dependency "actionview",  rails_version
-  s.add_dependency "bindex",      ">= 0.4.0"
+  s.add_dependency "railties",   rails_version
+  s.add_dependency "actionpack", rails_version
 end
